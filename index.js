@@ -77,16 +77,52 @@ class NseDataSource {
     return symbols;
   }
 
-  loadLocalBhavdata() {
+  loadHistoryBhavdata(maxDays = 20) {
     const files = fs
       .readdirSync(this.rootDir)
-      .filter((f) => /^sec_bhavdata_full_.*\.csv$/i.test(f))
-      .sort();
+      .map((name) => {
+        const m = name.match(/^sec_bhavdata_full_(\d{2})(\d{2})(\d{4})\.csv$/i);
+        if (!m) return null;
+        return { name, ts: Date.UTC(Number(m[3]), Number(m[2]) - 1, Number(m[1])) };
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.ts - b.ts)
+      .slice(-maxDays);
 
-    if (!files.length) return null;
-    const latest = files[files.length - 1];
-    const text = fs.readFileSync(path.join(this.rootDir, latest), 'utf8');
-    return { source: latest, rows: CsvParser.parseObjects(text) };
+    return files.map((f) => ({
+      source: f.name,
+      ts: f.ts,
+      rows: CsvParser.parseObjects(fs.readFileSync(path.join(this.rootDir, f.name), 'utf8')),
+    }));
+  }
+
+  loadHistoryFuturesOi(maxDays = 20) {
+    const files = fs
+      .readdirSync(this.rootDir)
+      .map((name) => {
+        const m = name.match(/^(?:fo_bhav|fno_oi)_(\d{2})(\d{2})(\d{4})\.csv$/i);
+        if (!m) return null;
+        return { name, ts: Date.UTC(Number(m[3]), Number(m[2]) - 1, Number(m[1])) };
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.ts - b.ts)
+      .slice(-maxDays);
+
+    const byDateSymbol = new Map();
+    for (const f of files) {
+      const rows = CsvParser.parseObjects(fs.readFileSync(path.join(this.rootDir, f.name), 'utf8'));
+      const dayMap = new Map();
+      for (const r of rows) {
+        const inst = (r.INSTRUMENT || r.FININSTRMACTYP || '').trim().toUpperCase();
+        if (!inst.startsWith('FUT') || inst.includes('IDX')) continue;
+        const sym = (r.SYMBOL || r.TCKRSYMB || '').trim().toUpperCase();
+        const oi = Number(r.OPEN_INT ?? r.OI ?? r.OPNINT);
+        if (!sym || !Number.isFinite(oi)) continue;
+        dayMap.set(sym, (dayMap.get(sym) || 0) + oi);
+      }
+      byDateSymbol.set(f.ts, dayMap);
+    }
+    return byDateSymbol;
   }
 
   static formatDate(date) {
@@ -100,8 +136,7 @@ class NseDataSource {
     if (/^sec_bhavdata_full_[A-Za-z0-9_-]+\.csv$/i.test(base)) {
       return base;
     }
-    const stamp = NseDataSource.formatDate(new Date());
-    return `sec_bhavdata_full_${stamp}.csv`;
+    return `sec_bhavdata_full_${NseDataSource.formatDate(new Date())}.csv`;
   }
 
   saveUploadedBhavdata(rawName, csvBuffer) {
@@ -135,17 +170,18 @@ class NseDataSource {
 
         const rows = CsvParser.parseObjects(text);
         if (rows.length > 0) {
-          return { source: `sec_bhavdata_full_${stamp}.csv`, rows };
+          return [{ source: `sec_bhavdata_full_${stamp}.csv`, ts: d.getTime(), rows }];
         }
       } catch {
         // Try previous calendar day
       }
     }
-    return null;
+    return [];
   }
 
-  async loadBhavdata() {
-    return this.loadLocalBhavdata() || (await this.fetchRemoteBhavdata());
+  async loadBhavdata(maxDays = 20) {
+    const local = this.loadHistoryBhavdata(maxDays);
+    return local.length ? local : await this.fetchRemoteBhavdata();
   }
 }
 
@@ -211,36 +247,105 @@ class StockScreener {
     this.cache = null;
   }
 
-  static normalizeRows(rows, fnoSet) {
-    const stocks = [];
+  static buildScreenerRows(history, fnoSet, streakDays = 3, futuresOiByDate = new Map()) {
+    const n = Math.max(1, Math.min(60, Number(streakDays) || 3));
+    const bySymbol = new Map();
 
-    for (const r of rows) {
-      const symbol = (r.SYMBOL || '').trim().toUpperCase();
-      const series = (r.SERIES || '').trim().toUpperCase();
-      if (series !== 'EQ') continue;
-      if (fnoSet.size > 0 && !fnoSet.has(symbol)) continue;
+    for (const day of history) {
+      for (const r of day.rows) {
+        const symbol = (r.SYMBOL || '').trim().toUpperCase();
+        const series = (r.SERIES || '').trim().toUpperCase();
+        if (series !== 'EQ') continue;
+        if (fnoSet.size > 0 && !fnoSet.has(symbol)) continue;
 
-      const close = Number(r.CLOSE_PRICE ?? r.CLOSE);
-      const prevClose = Number(r.PREV_CLOSE ?? r.PREVCLOSE);
-      const tradedQty = Number(r.TTL_TRD_QNTY ?? r.TOTTRDQTY);
-      const delivQty = Number(r.DELIV_QTY ?? r.DELIVERYQTY);
-      let deliveryPct = Number(r.DELIV_PER ?? r.DELIVERYPER);
+        const close = Number(r.CLOSE_PRICE ?? r.CLOSE);
+        const prevClose = Number(r.PREV_CLOSE ?? r.PREVCLOSE);
+        const tradedQty = Number(r.TTL_TRD_QNTY ?? r.TOTTRDQTY);
+        const delivQty = Number(r.DELIV_QTY ?? r.DELIVERYQTY);
+        let deliveryPct = Number(r.DELIV_PER ?? r.DELIVERYPER);
+        if (!Number.isFinite(deliveryPct) && Number.isFinite(delivQty) && tradedQty > 0) {
+          deliveryPct = (delivQty / tradedQty) * 100;
+        }
 
-      if (!Number.isFinite(deliveryPct) && Number.isFinite(delivQty) && tradedQty > 0) {
-        deliveryPct = (delivQty / tradedQty) * 100;
+        if (!bySymbol.has(symbol)) bySymbol.set(symbol, []);
+        bySymbol.get(symbol).push({
+          ts: day.ts,
+          close: Number.isFinite(close) ? close : null,
+          prevClose: Number.isFinite(prevClose) ? prevClose : null,
+          tradedQty: Number.isFinite(tradedQty) ? tradedQty : null,
+          delivQty: Number.isFinite(delivQty) ? delivQty : null,
+          deliveryPct: Number.isFinite(deliveryPct) ? deliveryPct : null,
+        });
       }
+    }
 
-      stocks.push({
+    const out = [];
+    for (const [symbol, pts] of bySymbol.entries()) {
+      pts.sort((a, b) => a.ts - b.ts);
+      const latest = pts[pts.length - 1];
+      if (!latest) continue;
+
+      const windowN = pts.slice(-n);
+      const higherCloseStreak =
+        windowN.length === n &&
+        windowN.every(
+          (p) => Number.isFinite(p.close) && Number.isFinite(p.prevClose) && p.close > p.prevClose
+        );
+
+      const delivWindow = pts
+        .slice(-20)
+        .map((p) => p.deliveryPct)
+        .filter((v) => Number.isFinite(v));
+
+      const sma20 = delivWindow.length
+        ? delivWindow.reduce((sum, v) => sum + v, 0) / delivWindow.length
+        : null;
+
+      const deliveryPct = Number.isFinite(latest.deliveryPct)
+        ? Number(latest.deliveryPct.toFixed(2))
+        : null;
+      const sma20Rounded = Number.isFinite(sma20) ? Number(sma20.toFixed(2)) : null;
+
+      const delivQtyWindow = pts
+        .slice(-20)
+        .map((p) => p.delivQty)
+        .filter((v) => Number.isFinite(v));
+
+      const delivSma20 = delivQtyWindow.length
+        ? delivQtyWindow.reduce((sum, v) => sum + v, 0) / delivQtyWindow.length
+        : null;
+
+      const latestDelivQty = Number.isFinite(latest.delivQty) ? latest.delivQty : null;
+      const delivSma20Rounded = Number.isFinite(delivSma20) ? Math.round(delivSma20) : null;
+      const aboveDelivSma20 =
+        latestDelivQty !== null && delivSma20Rounded !== null && latestDelivQty > delivSma20Rounded;
+
+      const last3Dates = pts.slice(-3).map((p) => p.ts);
+      const oi3 = last3Dates.map((ts) => futuresOiByDate.get(ts)?.get(symbol));
+      const futuresOiUp3d =
+        oi3.length === 3 &&
+        oi3.every((v) => Number.isFinite(v)) &&
+        oi3[0] < oi3[1] &&
+        oi3[1] < oi3[2];
+
+      out.push({
         symbol,
-        close: Number.isFinite(close) ? close : null,
-        prevClose: Number.isFinite(prevClose) ? prevClose : null,
-        tradedQty: Number.isFinite(tradedQty) ? tradedQty : null,
-        delivQty: Number.isFinite(delivQty) ? delivQty : null,
-        deliveryPct: Number.isFinite(deliveryPct) ? Number(deliveryPct.toFixed(2)) : null,
+        close: latest.close,
+        prevClose: latest.prevClose,
+        tradedQty: latest.tradedQty,
+        delivQty: latestDelivQty,
+        delivSma20: delivSma20Rounded,
+        aboveDelivSma20,
+        deliveryPct,
+        sma20: sma20Rounded,
+        aboveSma20: deliveryPct !== null && sma20Rounded !== null && deliveryPct > sma20Rounded,
+        higherCloseStreak,
+        futuresOiUp3d,
+        streakDays: n,
       });
     }
 
-    return stocks.sort((a, b) => (b.deliveryPct ?? -Infinity) - (a.deliveryPct ?? -Infinity));
+    return out.sort((a, b) => (b.deliveryPct ?? -Infinity) - (a.deliveryPct ?? -Infinity));
   }
 
   static compareStocks(sortKey, dir) {
@@ -259,27 +364,33 @@ class StockScreener {
     };
   }
 
-  async ensureLoaded(forceRefresh = false) {
-    if (!forceRefresh && this.cache) return this.cache;
+  async ensureLoaded(forceRefresh = false, streakDays = 3) {
+    const n = Math.max(1, Math.min(60, Number(streakDays) || 3));
+
+    if (!forceRefresh && this.cache && this.cache.streakDays === n) {
+      return this.cache;
+    }
 
     if (!forceRefresh) {
       const diskUniverse = this.diskStore.loadUniverse();
-      if (diskUniverse) {
+      if (diskUniverse && diskUniverse.streakDays === n) {
         this.cache = diskUniverse;
         return this.cache;
       }
     }
 
     const fnoSet = this.dataSource.loadFnoUniverse();
-    const dataset = await this.dataSource.loadBhavdata();
+    const maxWindow = Math.max(20, n);
+    const history = await this.dataSource.loadBhavdata(maxWindow);
+    const futuresOiByDate = this.dataSource.loadHistoryFuturesOi(maxWindow);
+    const latestSource = history.length ? history[history.length - 1].source : null;
 
-    this.cache = dataset
-      ? {
-          source: dataset.source,
-          universeTotal: fnoSet.size,
-          stocks: StockScreener.normalizeRows(dataset.rows, fnoSet),
-        }
-      : { source: null, universeTotal: fnoSet.size, stocks: [] };
+    this.cache = {
+      source: latestSource,
+      streakDays: n,
+      universeTotal: fnoSet.size,
+      stocks: StockScreener.buildScreenerRows(history, fnoSet, n, futuresOiByDate),
+    };
 
     this.diskStore.saveUniverse(this.cache);
     this.diskStore.clearSlice();
@@ -294,8 +405,17 @@ class StockScreener {
     match = 'contains',
     sort = 'deliveryPct',
     order = 'desc',
+    streakDays = '3',
+    requireStreak = 'false',
+    requireDelivSma = 'false',
+    requireOi3d = 'false',
   }) {
-    const data = await this.ensureLoaded();
+    const n = Math.max(1, Math.min(60, Number(streakDays) || 3));
+    const mustStreak = String(requireStreak).toLowerCase() === 'true' || String(requireStreak) === '1';
+    const mustDelivSma = String(requireDelivSma).toLowerCase() === 'true' || String(requireDelivSma) === '1';
+    const mustOi3d = String(requireOi3d).toLowerCase() === 'true' || String(requireOi3d) === '1';
+    const data = await this.ensureLoaded(false, n);
+
     const q = String(search).trim().toUpperCase();
     const minDeliv = Number.isFinite(Number(minDelivery)) ? Number(minDelivery) : 0;
     const limitLower = String(limit).toLowerCase();
@@ -307,25 +427,31 @@ class StockScreener {
       'prevClose',
       'tradedQty',
       'delivQty',
+      'delivSma20',
       'deliveryPct',
+      'sma20',
     ]);
     const sortKey = allowedSorts.has(sort) ? sort : 'deliveryPct';
 
-    const signature = `${data.source}|${q}|${match}|${minDeliv}|${limitLower}`;
+    const signature = `${data.source}|${n}|${mustStreak}|${mustDelivSma}|${mustOi3d}|${q}|${match}|${minDeliv}|${limitLower}`;
 
     let list;
     let filteredTotal;
+
+    const filterFn = (s) => {
+      if (mustStreak && !s.higherCloseStreak) return false;
+      if (mustDelivSma && !s.aboveDelivSma20) return false;
+      if (mustOi3d && !s.futuresOiUp3d) return false;
+      if ((s.deliveryPct ?? -Infinity) < minDeliv) return false;
+      if (!q) return true;
+      return match === 'starts' ? s.symbol.startsWith(q) : s.symbol.includes(q);
+    };
 
     if (limitLower !== 'all') {
       let diskSlice = this.diskStore.loadSlice();
 
       if (!diskSlice || diskSlice.signature !== signature) {
-        const filtered = data.stocks.filter((s) => {
-          if ((s.deliveryPct ?? -Infinity) < minDeliv) return false;
-          if (!q) return true;
-          return match === 'starts' ? s.symbol.startsWith(q) : s.symbol.includes(q);
-        });
-
+        const filtered = data.stocks.filter(filterFn);
         const topN = Math.max(1, Number(limit) || 10);
         const topStocks = [...filtered]
           .sort(StockScreener.compareStocks('deliveryPct', -1))
@@ -341,18 +467,14 @@ class StockScreener {
       filteredTotal = diskSlice.filteredTotal;
       list = [...diskSlice.stocks].sort(StockScreener.compareStocks(sortKey, dir));
     } else {
-      const filtered = data.stocks.filter((s) => {
-        if ((s.deliveryPct ?? -Infinity) < minDeliv) return false;
-        if (!q) return true;
-        return match === 'starts' ? s.symbol.startsWith(q) : s.symbol.includes(q);
-      });
-
+      const filtered = data.stocks.filter(filterFn);
       filteredTotal = filtered.length;
       list = [...filtered].sort(StockScreener.compareStocks(sortKey, dir));
     }
 
     return {
       source: data.source,
+      streakDays: n,
       universeTotal: data.universeTotal,
       filteredTotal,
       returned: list.length,
@@ -404,8 +526,7 @@ class DashboardServer {
 
     const boundary = boundaryMatch[1] || boundaryMatch[2];
     const raw = bodyBuffer.toString('latin1');
-    const marker = `--${boundary}`;
-    const parts = raw.split(marker).slice(1, -1);
+    const parts = raw.split(`--${boundary}`).slice(1, -1);
 
     for (const part of parts) {
       const splitIdx = part.indexOf('\r\n\r\n');
@@ -433,7 +554,6 @@ class DashboardServer {
       try {
         const bodyBuffer = await DashboardServer.readBodyLimited(req);
         const { fileName, csvBuffer } = DashboardServer.extractUploadedCsv(req, bodyBuffer);
-
         const text = csvBuffer.toString('utf8');
         if (!text.includes(',') || text.trimStart().startsWith('<')) {
           DashboardServer.sendJson(res, 400, { error: 'Invalid CSV content' });
@@ -441,7 +561,8 @@ class DashboardServer {
         }
 
         const savedAs = this.screener.dataSource.saveUploadedBhavdata(fileName, csvBuffer);
-        const data = await this.screener.ensureLoaded(true);
+        const streakDays = Number(url.searchParams.get('streakDays') || 3);
+        const data = await this.screener.ensureLoaded(true, streakDays);
 
         DashboardServer.sendJson(res, 200, {
           uploaded: true,
@@ -456,7 +577,8 @@ class DashboardServer {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/refresh') {
-      const data = await this.screener.ensureLoaded(true);
+      const streakDays = Number(url.searchParams.get('streakDays') || 3);
+      const data = await this.screener.ensureLoaded(true, streakDays);
       DashboardServer.sendJson(res, 200, {
         refreshed: true,
         source: data.source,
@@ -485,6 +607,10 @@ class DashboardServer {
         match: url.searchParams.get('match') || 'contains',
         sort: url.searchParams.get('sort') || 'deliveryPct',
         order: url.searchParams.get('order') || 'desc',
+        streakDays: url.searchParams.get('streakDays') || '3',
+        requireStreak: url.searchParams.get('requireStreak') || 'false',
+        requireDelivSma: url.searchParams.get('requireDelivSma') || 'false',
+        requireOi3d: url.searchParams.get('requireOi3d') || 'false',
       });
       DashboardServer.sendJson(res, 200, result);
       return;
@@ -507,6 +633,8 @@ class DashboardServer {
   table{width:100%;border-collapse:collapse;margin-top:14px;background:#1e293b}
   th,td{padding:8px 10px;border-bottom:1px solid #334155;text-align:left}
   th{position:sticky;top:0;background:#0f172a}
+  tr.above-sma{background:rgba(22,163,74,.18);border-left:3px solid #22c55e}
+  tr.above-deliv-qty{box-shadow:inset 0 -2px 0 #38bdf8}
 </style>
 </head><body>
   <nav>
@@ -522,8 +650,15 @@ class DashboardServer {
       <option value="starts">Starts with</option>
     </select>
     <input id="minDelivery" type="number" min="0" max="100" step="5" value="0" style="width:110px" placeholder="Min Deliv %" />
+    <input id="streakDays" type="number" min="1" max="60" value="3" style="width:90px" title="N days close > prevClose" />
+    <label><input id="requireStreak" type="checkbox" /> N-Day Up</label>
+    <label><input id="requireDelivSma" type="checkbox" /> Deliv Qty &gt; SMA20</label>
+    <label><input id="requireOi3d" type="checkbox" /> OI 3d Up</label>
     <select id="sort">
       <option value="deliveryPct" selected>Sort: Delivery %</option>
+      <option value="sma20">Sort: SMA 20d %</option>
+      <option value="delivQty">Sort: Deliv Qty</option>
+      <option value="delivSma20">Sort: Deliv SMA 20d</option>
       <option value="symbol">Sort: Symbol</option>
       <option value="close">Sort: Close</option>
       <option value="tradedQty">Sort: Traded Qty</option>
@@ -545,18 +680,22 @@ class DashboardServer {
   </div>
   <p id="meta">Loading...</p>
   <table>
-    <thead><tr><th>#</th><th>Symbol</th><th>Close</th><th>Prev Close</th><th>Traded Qty</th><th>Delivery %</th></tr></thead>
+    <thead><tr><th>#</th><th>Symbol</th><th>Close</th><th>Prev Close</th><th>Traded Qty</th><th>Delivery %</th><th>SMA 20d %</th><th>Deliv Qty</th><th>Deliv SMA 20d</th><th>Streak</th><th>OI 3d Up</th></tr></thead>
     <tbody id="rows"></tbody>
   </table>
   <script>
     const $ = (id) => document.getElementById(id);
-    const controls = ['search', 'match', 'minDelivery', 'sort', 'order', 'limit'];
+    const controls = ['search', 'match', 'minDelivery', 'streakDays', 'requireStreak', 'requireDelivSma', 'requireOi3d', 'sort', 'order', 'limit'];
 
     function buildParams() {
       return new URLSearchParams({
         search: $('search').value,
         match: $('match').value,
         minDelivery: $('minDelivery').value || '0',
+        streakDays: $('streakDays').value || '3',
+        requireStreak: String($('requireStreak').checked),
+        requireDelivSma: String($('requireDelivSma').checked),
+        requireOi3d: String($('requireOi3d').checked),
         sort: $('sort').value,
         order: $('order').value,
         limit: $('limit').value,
@@ -570,14 +709,25 @@ class DashboardServer {
       const data = await res.json();
       $('meta').textContent =
         'Source: ' + (data.source || 'none') +
+        ' | N=' + data.streakDays + 'd' +
         ' | Showing ' + data.returned + ' of ' + data.filteredTotal +
         ' (Universe: ' + data.universeTotal + ')';
-      $('rows').innerHTML = (data.stocks || []).map((s, i) =>
-        '<tr><td>' + (i + 1) + '</td><td><b>' + s.symbol + '</b></td>' +
-        '<td>' + (s.close ?? '-') + '</td><td>' + (s.prevClose ?? '-') + '</td>' +
-        '<td>' + (s.tradedQty ? s.tradedQty.toLocaleString('en-IN') : '-') + '</td>' +
-        '<td><b>' + (s.deliveryPct ?? '-') + '%</b></td></tr>'
-      ).join('');
+      $('rows').innerHTML = (data.stocks || []).map((s, i) => {
+        const rowCls = [
+          s.aboveSma20 ? 'above-sma' : '',
+          s.aboveDelivSma20 ? 'above-deliv-qty' : '',
+        ].filter(Boolean).join(' ');
+        return '<tr class="' + rowCls + '">' +
+          '<td>' + (i + 1) + '</td><td><b>' + s.symbol + '</b></td>' +
+          '<td>' + (s.close ?? '-') + '</td><td>' + (s.prevClose ?? '-') + '</td>' +
+          '<td>' + (s.tradedQty ? s.tradedQty.toLocaleString('en-IN') : '-') + '</td>' +
+          '<td><b>' + (s.deliveryPct ?? '-') + '%</b></td>' +
+          '<td>' + (s.sma20 ?? '-') + '%</td>' +
+          '<td>' + (s.delivQty ? s.delivQty.toLocaleString('en-IN') : '-') + '</td>' +
+          '<td>' + (s.delivSma20 ? s.delivSma20.toLocaleString('en-IN') : '-') + '</td>' +
+          '<td>' + (s.higherCloseStreak ? 'YES' : 'no') + '</td>' +
+          '<td>' + (s.futuresOiUp3d ? 'YES' : 'no') + '</td></tr>';
+      }).join('');
     }
 
     controls.forEach((id) => $(id).addEventListener('input', load));
@@ -587,7 +737,10 @@ class DashboardServer {
       if (!file) return;
       const form = new FormData();
       form.append('file', file, file.name);
-      const res = await fetch('/api/upload-csv', { method: 'POST', body: form });
+      const res = await fetch('/api/upload-csv?streakDays=' + encodeURIComponent($('streakDays').value || '3'), {
+        method: 'POST',
+        body: form,
+      });
       const out = await res.json();
       if (!res.ok) {
         $('meta').textContent = 'Upload failed: ' + (out.error || res.status);
@@ -596,13 +749,17 @@ class DashboardServer {
       await load();
     });
     $('refresh').addEventListener('click', async () => {
-      await fetch('/api/refresh', { method: 'POST' });
+      await fetch('/api/refresh?streakDays=' + encodeURIComponent($('streakDays').value || '3'), { method: 'POST' });
       load();
     });
     $('clear').addEventListener('click', () => {
       $('search').value = '';
       $('match').value = 'contains';
       $('minDelivery').value = '0';
+      $('streakDays').value = '3';
+      $('requireStreak').checked = false;
+      $('requireDelivSma').checked = false;
+      $('requireOi3d').checked = false;
       $('sort').value = 'deliveryPct';
       $('order').value = 'desc';
       $('limit').value = '${defaultLimit}';
