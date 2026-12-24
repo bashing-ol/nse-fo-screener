@@ -55,8 +55,10 @@ class CsvParser {
 }
 
 class NseDataSource {
-  constructor(rootDir = process.cwd()) {
+  constructor(rootDir = process.cwd(), uploadDir = path.join(rootDir, 'uploads')) {
     this.rootDir = rootDir;
+    this.uploadDir = uploadDir;
+    fs.mkdirSync(this.uploadDir, { recursive: true });
   }
 
   loadFnoUniverse() {
@@ -78,21 +80,27 @@ class NseDataSource {
   }
 
   loadHistoryBhavdata(maxDays = 20) {
-    const files = fs
-      .readdirSync(this.rootDir)
-      .map((name) => {
+    const dirs = [this.rootDir, this.uploadDir];
+    const byName = new Map();
+
+    for (const dir of dirs) {
+      if (!fs.existsSync(dir)) continue;
+      for (const name of fs.readdirSync(dir)) {
         const m = name.match(/^sec_bhavdata_full_(\d{2})(\d{2})(\d{4})\.csv$/i);
-        if (!m) return null;
-        return { name, ts: Date.UTC(Number(m[3]), Number(m[2]) - 1, Number(m[1])) };
-      })
-      .filter(Boolean)
+        if (!m) continue;
+        const ts = Date.UTC(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
+        byName.set(name, { name, fullPath: path.join(dir, name), ts });
+      }
+    }
+
+    const files = Array.from(byName.values())
       .sort((a, b) => a.ts - b.ts)
       .slice(-maxDays);
 
     return files.map((f) => ({
       source: f.name,
       ts: f.ts,
-      rows: CsvParser.parseObjects(fs.readFileSync(path.join(this.rootDir, f.name), 'utf8')),
+      rows: CsvParser.parseObjects(fs.readFileSync(f.fullPath, 'utf8')),
     }));
   }
 
@@ -141,7 +149,7 @@ class NseDataSource {
 
   saveUploadedBhavdata(rawName, csvBuffer) {
     const fileName = NseDataSource.sanitizeBhavdataFilename(rawName);
-    const dest = path.join(this.rootDir, fileName);
+    const dest = path.join(this.uploadDir, fileName);
     const tmp = `${dest}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, csvBuffer);
     fs.renameSync(tmp, dest);
@@ -162,7 +170,10 @@ class NseDataSource {
       const url = `https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_${stamp}.csv`;
 
       try {
-        const res = await fetch(url, { headers });
+        const res = await fetch(url, {
+          headers,
+          signal: AbortSignal.timeout(10000),
+        });
         if (!res.ok) continue;
 
         const text = await res.text();
@@ -461,7 +472,7 @@ class StockScreener {
           { source: data.source, signature, filteredTotal: filtered.length },
           topStocks
         );
-        diskSlice = { source: data.source, filteredTotal: filtered.length, stocks: topStocks };
+        diskSlice = { source: data.source, signature, filteredTotal: filtered.length, stocks: topStocks };
       }
 
       filteredTotal = diskSlice.filteredTotal;
@@ -484,10 +495,17 @@ class StockScreener {
 }
 
 class DashboardServer {
-  constructor(screener, port = 3000) {
+  constructor(screener, port = 3000, adminToken = process.env.UPLOAD_TOKEN || '') {
     this.screener = screener;
     this.port = port;
+    this.adminToken = adminToken;
     this.server = http.createServer((req, res) => this.handleRequest(req, res));
+  }
+
+  isAuthorized(req) {
+    if (!this.adminToken) return true;
+    const provided = String(req.headers['x-admin-token'] || '');
+    return provided === this.adminToken;
   }
 
   static sendJson(res, status, payload) {
@@ -551,6 +569,10 @@ class DashboardServer {
     const url = new URL(req.url || '/', `http://localhost:${this.port}`);
 
     if (req.method === 'POST' && url.pathname === '/api/upload-csv') {
+      if (!this.isAuthorized(req)) {
+        DashboardServer.sendJson(res, 401, { error: 'Unauthorized' });
+        return;
+      }
       try {
         const bodyBuffer = await DashboardServer.readBodyLimited(req);
         const { fileName, csvBuffer } = DashboardServer.extractUploadedCsv(req, bodyBuffer);
@@ -577,13 +599,21 @@ class DashboardServer {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/refresh') {
-      const streakDays = Number(url.searchParams.get('streakDays') || 3);
-      const data = await this.screener.ensureLoaded(true, streakDays);
-      DashboardServer.sendJson(res, 200, {
-        refreshed: true,
-        source: data.source,
-        universeTotal: data.universeTotal,
-      });
+      if (!this.isAuthorized(req)) {
+        DashboardServer.sendJson(res, 401, { error: 'Unauthorized' });
+        return;
+      }
+      try {
+        const streakDays = Number(url.searchParams.get('streakDays') || 3);
+        const data = await this.screener.ensureLoaded(true, streakDays);
+        DashboardServer.sendJson(res, 200, {
+          refreshed: true,
+          source: data.source,
+          universeTotal: data.universeTotal,
+        });
+      } catch (err) {
+        DashboardServer.sendJson(res, err.status || 500, { error: err.message || 'Refresh failed' });
+      }
       return;
     }
 
@@ -600,19 +630,23 @@ class DashboardServer {
     }
 
     if (url.pathname === '/api/stocks') {
-      const result = await this.screener.query({
-        search: url.searchParams.get('search') || '',
-        limit: url.searchParams.get('limit') || '10',
-        minDelivery: url.searchParams.get('minDelivery') || '0',
-        match: url.searchParams.get('match') || 'contains',
-        sort: url.searchParams.get('sort') || 'deliveryPct',
-        order: url.searchParams.get('order') || 'desc',
-        streakDays: url.searchParams.get('streakDays') || '3',
-        requireStreak: url.searchParams.get('requireStreak') || 'false',
-        requireDelivSma: url.searchParams.get('requireDelivSma') || 'false',
-        requireOi3d: url.searchParams.get('requireOi3d') || 'false',
-      });
-      DashboardServer.sendJson(res, 200, result);
+      try {
+        const result = await this.screener.query({
+          search: url.searchParams.get('search') || '',
+          limit: url.searchParams.get('limit') || '10',
+          minDelivery: url.searchParams.get('minDelivery') || '0',
+          match: url.searchParams.get('match') || 'contains',
+          sort: url.searchParams.get('sort') || 'deliveryPct',
+          order: url.searchParams.get('order') || 'desc',
+          streakDays: url.searchParams.get('streakDays') || '3',
+          requireStreak: url.searchParams.get('requireStreak') || 'false',
+          requireDelivSma: url.searchParams.get('requireDelivSma') || 'false',
+          requireOi3d: url.searchParams.get('requireOi3d') || 'false',
+        });
+        DashboardServer.sendJson(res, 200, result);
+      } catch (err) {
+        DashboardServer.sendJson(res, err.status || 500, { error: err.message || 'Query failed' });
+      }
       return;
     }
 
@@ -673,6 +707,7 @@ class DashboardServer {
       <option value="50" ${defaultLimit === '50' ? 'selected' : ''}>Top 50</option>
       <option value="all" ${defaultLimit === 'all' ? 'selected' : ''}>All</option>
     </select>
+    <input id="adminToken" type="password" placeholder="Admin token (optional)" style="width:170px" />
     <input id="csvFile" type="file" accept=".csv,text/csv" />
     <button id="uploadCsv" type="button">Upload CSV</button>
     <button id="refresh" type="button">Reload CSV</button>
@@ -685,7 +720,15 @@ class DashboardServer {
   </table>
   <script>
     const $ = (id) => document.getElementById(id);
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
     const controls = ['search', 'match', 'minDelivery', 'streakDays', 'requireStreak', 'requireDelivSma', 'requireOi3d', 'sort', 'order', 'limit'];
+
+    function authHeaders() {
+      const token = $('adminToken').value.trim();
+      return token ? { 'x-admin-token': token } : {};
+    }
 
     function buildParams() {
       return new URLSearchParams({
@@ -707,6 +750,10 @@ class DashboardServer {
       $('rawJson').href = '/api/stocks?' + qs.toString();
       const res = await fetch('/api/stocks?' + qs.toString());
       const data = await res.json();
+      if (!res.ok) {
+        $('meta').textContent = 'Error: ' + (data.error || res.status);
+        return;
+      }
       $('meta').textContent =
         'Source: ' + (data.source || 'none') +
         ' | N=' + data.streakDays + 'd' +
@@ -718,7 +765,7 @@ class DashboardServer {
           s.aboveDelivSma20 ? 'above-deliv-qty' : '',
         ].filter(Boolean).join(' ');
         return '<tr class="' + rowCls + '">' +
-          '<td>' + (i + 1) + '</td><td><b>' + s.symbol + '</b></td>' +
+          '<td>' + (i + 1) + '</td><td><b>' + esc(s.symbol) + '</b></td>' +
           '<td>' + (s.close ?? '-') + '</td><td>' + (s.prevClose ?? '-') + '</td>' +
           '<td>' + (s.tradedQty ? s.tradedQty.toLocaleString('en-IN') : '-') + '</td>' +
           '<td><b>' + (s.deliveryPct ?? '-') + '%</b></td>' +
@@ -739,6 +786,7 @@ class DashboardServer {
       form.append('file', file, file.name);
       const res = await fetch('/api/upload-csv?streakDays=' + encodeURIComponent($('streakDays').value || '3'), {
         method: 'POST',
+        headers: authHeaders(),
         body: form,
       });
       const out = await res.json();
@@ -749,8 +797,16 @@ class DashboardServer {
       await load();
     });
     $('refresh').addEventListener('click', async () => {
-      await fetch('/api/refresh?streakDays=' + encodeURIComponent($('streakDays').value || '3'), { method: 'POST' });
-      load();
+      const res = await fetch('/api/refresh?streakDays=' + encodeURIComponent($('streakDays').value || '3'), {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      const out = await res.json();
+      if (!res.ok) {
+        $('meta').textContent = 'Refresh failed: ' + (out.error || res.status);
+        return;
+      }
+      await load();
     });
     $('clear').addEventListener('click', () => {
       $('search').value = '';
@@ -778,8 +834,9 @@ class DashboardServer {
   }
 }
 
+const port = Number(process.env.PORT) || 3000;
 const dataSource = new NseDataSource();
 const diskStore = new DiskSliceStore();
 const screener = new StockScreener(dataSource, diskStore);
-const app = new DashboardServer(screener, 3000);
+const app = new DashboardServer(screener, port);
 app.start();
