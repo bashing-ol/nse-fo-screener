@@ -620,7 +620,7 @@ class DashboardServer {
   }
 
   static htmlPage({ mode = 'top', defaultLimit = '10' } = {}) {
-    const title = mode === 'all' ? 'All F&O Stocks — Delivery %' : 'NSE F&O Screener';
+    const title = mode === 'all' ? 'All F&O Stocks' : 'NSE F&O Screener';
     return `<!doctype html>
 <html><head><meta charset="utf-8"><title>${title}</title>
 <style>
