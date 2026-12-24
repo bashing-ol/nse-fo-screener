@@ -58,6 +58,7 @@ class NseDataSource {
   constructor(rootDir = process.cwd(), uploadDir = path.join(rootDir, 'uploads')) {
     this.rootDir = rootDir;
     this.uploadDir = uploadDir;
+    this.activeUploadName = null;
     fs.mkdirSync(this.uploadDir, { recursive: true });
   }
 
@@ -80,26 +81,53 @@ class NseDataSource {
   }
 
   loadHistoryBhavdata(maxDays = 20) {
-    const dirs = [this.rootDir, this.uploadDir];
-    const byName = new Map();
+    const byKey = new Map();
 
-    for (const dir of dirs) {
-      if (!fs.existsSync(dir)) continue;
-      for (const name of fs.readdirSync(dir)) {
+    if (fs.existsSync(this.rootDir)) {
+      for (const name of fs.readdirSync(this.rootDir)) {
         const m = name.match(/^sec_bhavdata_full_(\d{2})(\d{2})(\d{4})\.csv$/i);
         if (!m) continue;
         const ts = Date.UTC(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
-        byName.set(name, { name, fullPath: path.join(dir, name), ts });
+        byKey.set(`root:${name}`, {
+          name,
+          fullPath: path.join(this.rootDir, name),
+          ts,
+          isUpload: false,
+          isActiveUpload: false,
+        });
       }
     }
 
-    const files = Array.from(byName.values())
-      .sort((a, b) => a.ts - b.ts)
+    if (fs.existsSync(this.uploadDir)) {
+      for (const name of fs.readdirSync(this.uploadDir)) {
+        if (!name.toLowerCase().endsWith('.csv')) continue;
+        const fullPath = path.join(this.uploadDir, name);
+        const stat = fs.statSync(fullPath);
+        const m = name.match(/^sec_bhavdata_full_(\d{2})(\d{2})(\d{4})\.csv$/i);
+        const ts = m
+          ? Date.UTC(Number(m[3]), Number(m[2]) - 1, Number(m[1]))
+          : stat.mtimeMs;
+        byKey.set(`upload:${name}`, {
+          name,
+          fullPath,
+          ts,
+          isUpload: true,
+          isActiveUpload: this.activeUploadName === name,
+        });
+      }
+    }
+
+    const files = Array.from(byKey.values())
+      .sort((a, b) => {
+        if (a.isActiveUpload !== b.isActiveUpload) return a.isActiveUpload ? 1 : -1;
+        return a.ts - b.ts || Number(a.isUpload) - Number(b.isUpload);
+      })
       .slice(-maxDays);
 
-    return files.map((f) => ({
+    return files.map((f, idx) => ({
       source: f.name,
-      ts: f.ts,
+      fileName: f.name,
+      ts: f.isActiveUpload ? Date.now() + idx : f.ts,
       rows: CsvParser.parseObjects(fs.readFileSync(f.fullPath, 'utf8')),
     }));
   }
@@ -139,20 +167,22 @@ class NseDataSource {
     return `${dd}${mm}${date.getFullYear()}`;
   }
 
-  static sanitizeBhavdataFilename(rawName) {
+  static sanitizeUploadedFilename(rawName) {
     const base = path.basename(String(rawName || '').trim());
-    if (/^sec_bhavdata_full_[A-Za-z0-9_-]+\.csv$/i.test(base)) {
-      return base;
+    const cleaned = base.replace(/[^A-Za-z0-9._-]/g, '_');
+    if (!cleaned || cleaned === '.' || cleaned === '..') {
+      return 'uploaded.csv';
     }
-    return `sec_bhavdata_full_${NseDataSource.formatDate(new Date())}.csv`;
+    return cleaned.toLowerCase().endsWith('.csv') ? cleaned : `${cleaned}.csv`;
   }
 
   saveUploadedBhavdata(rawName, csvBuffer) {
-    const fileName = NseDataSource.sanitizeBhavdataFilename(rawName);
+    const fileName = NseDataSource.sanitizeUploadedFilename(rawName);
     const dest = path.join(this.uploadDir, fileName);
     const tmp = `${dest}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, csvBuffer);
     fs.renameSync(tmp, dest);
+    this.activeUploadName = fileName;
     return fileName;
   }
 
@@ -181,7 +211,8 @@ class NseDataSource {
 
         const rows = CsvParser.parseObjects(text);
         if (rows.length > 0) {
-          return [{ source: `sec_bhavdata_full_${stamp}.csv`, ts: d.getTime(), rows }];
+          const name = `sec_bhavdata_full_${stamp}.csv`;
+          return [{ source: name, fileName: name, ts: d.getTime(), rows }];
         }
       } catch {
         // Try previous calendar day
@@ -235,6 +266,7 @@ class DiskSliceStore {
       const map = new Map(raw.entries || []);
       return {
         source: raw.source,
+        fileName: raw.fileName ?? raw.source ?? null,
         signature: raw.signature,
         filteredTotal: raw.filteredTotal,
         stocks: Array.from(map.values()),
@@ -359,6 +391,33 @@ class StockScreener {
     return out.sort((a, b) => (b.deliveryPct ?? -Infinity) - (a.deliveryPct ?? -Infinity));
   }
 
+  loadFromUploadedCsv(fileName, csvText, streakDays = 3) {
+    const n = Math.max(1, Math.min(60, Number(streakDays) || 3));
+    const fnoSet = this.dataSource.loadFnoUniverse();
+    const rows = CsvParser.parseObjects(csvText);
+
+    const singleDayHistory = [
+      {
+        source: fileName,
+        fileName,
+        ts: Date.now(),
+        rows,
+      },
+    ];
+
+    this.cache = {
+      source: fileName,
+      fileName,
+      streakDays: n,
+      universeTotal: fnoSet.size,
+      stocks: StockScreener.buildScreenerRows(singleDayHistory, fnoSet, n, new Map()),
+    };
+
+    this.diskStore.saveUniverse(this.cache);
+    this.diskStore.clearSlice();
+    return this.cache;
+  }
+
   static compareStocks(sortKey, dir) {
     return (a, b) => {
       if (sortKey === 'symbol') {
@@ -375,7 +434,7 @@ class StockScreener {
     };
   }
 
-  async ensureLoaded(forceRefresh = false, streakDays = 3) {
+  async ensureLoaded(forceRefresh = false, streakDays = 3, activeFileName = null) {
     const n = Math.max(1, Math.min(60, Number(streakDays) || 3));
 
     if (!forceRefresh && this.cache && this.cache.streakDays === n) {
@@ -394,10 +453,14 @@ class StockScreener {
     const maxWindow = Math.max(20, n);
     const history = await this.dataSource.loadBhavdata(maxWindow);
     const futuresOiByDate = this.dataSource.loadHistoryFuturesOi(maxWindow);
-    const latestSource = history.length ? history[history.length - 1].source : null;
+    const latestDay = history.length ? history[history.length - 1] : null;
+    const latestSource = latestDay ? latestDay.source : null;
+    const prevFileName = this.cache?.fileName ?? this.diskStore.loadUniverse()?.fileName ?? null;
+    const resolvedFileName = activeFileName || prevFileName || latestDay?.fileName || latestSource;
 
     this.cache = {
       source: latestSource,
+      fileName: resolvedFileName,
       streakDays: n,
       universeTotal: fnoSet.size,
       stocks: StockScreener.buildScreenerRows(history, fnoSet, n, futuresOiByDate),
@@ -444,7 +507,8 @@ class StockScreener {
     ]);
     const sortKey = allowedSorts.has(sort) ? sort : 'deliveryPct';
 
-    const signature = `${data.source}|${n}|${mustStreak}|${mustDelivSma}|${mustOi3d}|${q}|${match}|${minDeliv}|${limitLower}`;
+    const fileName = data.fileName ?? data.source ?? null;
+    const signature = `${data.source}|${fileName}|${n}|${mustStreak}|${mustDelivSma}|${mustOi3d}|${q}|${match}|${minDeliv}|${limitLower}`;
 
     let list;
     let filteredTotal;
@@ -469,10 +533,10 @@ class StockScreener {
           .slice(0, topN);
 
         this.diskStore.saveSlice(
-          { source: data.source, signature, filteredTotal: filtered.length },
+          { source: data.source, fileName, signature, filteredTotal: filtered.length },
           topStocks
         );
-        diskSlice = { source: data.source, signature, filteredTotal: filtered.length, stocks: topStocks };
+        diskSlice = { source: data.source, fileName, signature, filteredTotal: filtered.length, stocks: topStocks };
       }
 
       filteredTotal = diskSlice.filteredTotal;
@@ -485,6 +549,7 @@ class StockScreener {
 
     return {
       source: data.source,
+      fileName,
       streakDays: n,
       universeTotal: data.universeTotal,
       filteredTotal,
@@ -509,7 +574,10 @@ class DashboardServer {
   }
 
   static sendJson(res, status, payload) {
-    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
     res.end(JSON.stringify(payload));
   }
 
@@ -537,29 +605,48 @@ class DashboardServer {
     const contentType = String(req.headers['content-type'] || '');
     const headerName = req.headers['x-filename'];
 
-    const boundaryMatch = contentType.match(/boundary=(?:"([^"]+)"|([^;]+))/i);
+    const boundaryMatch = contentType.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
     if (!boundaryMatch) {
       return { fileName: headerName, csvBuffer: bodyBuffer };
     }
 
-    const boundary = boundaryMatch[1] || boundaryMatch[2];
-    const raw = bodyBuffer.toString('latin1');
-    const parts = raw.split(`--${boundary}`).slice(1, -1);
+    const boundary = Buffer.from(`--${boundaryMatch[1] || boundaryMatch[2]}`, 'utf8');
+    const headerSep = Buffer.from('\r\n\r\n', 'utf8');
+    const crlf = Buffer.from('\r\n', 'utf8');
+    const dashDash = Buffer.from('--', 'utf8');
 
-    for (const part of parts) {
-      const splitIdx = part.indexOf('\r\n\r\n');
-      if (splitIdx === -1) continue;
-      const headersText = part.slice(0, splitIdx);
-      let payload = part.slice(splitIdx + 4);
-      if (payload.endsWith('\r\n')) payload = payload.slice(0, -2);
+    let pos = bodyBuffer.indexOf(boundary);
+    if (pos === -1) {
+      throw Object.assign(new Error('Invalid multipart boundary'), { status: 400 });
+    }
 
-      const nameMatch = headersText.match(/filename="([^"]+)"/i);
-      if (nameMatch || /name="file"/i.test(headersText)) {
-        return {
-          fileName: (nameMatch && nameMatch[1]) || headerName,
-          csvBuffer: Buffer.from(payload, 'latin1'),
-        };
+    while (pos !== -1) {
+      pos += boundary.length;
+      if (bodyBuffer.subarray(pos, pos + 2).equals(dashDash)) break;
+      if (bodyBuffer.subarray(pos, pos + 2).equals(crlf)) pos += 2;
+
+      const nextBoundary = bodyBuffer.indexOf(boundary, pos);
+      if (nextBoundary === -1) break;
+
+      const part = bodyBuffer.subarray(pos, nextBoundary);
+      const splitIdx = part.indexOf(headerSep);
+      if (splitIdx !== -1) {
+        const headersText = part.subarray(0, splitIdx).toString('utf8');
+        let payload = part.subarray(splitIdx + headerSep.length);
+        if (payload.subarray(-2).equals(crlf)) {
+          payload = payload.subarray(0, -2);
+        }
+
+        const nameMatch = headersText.match(/filename=(?:"([^"]+)"|([^;\r\n]+))/i);
+        const extractedName = (nameMatch && (nameMatch[1] || nameMatch[2]))?.trim();
+        if (extractedName || /name="file"/i.test(headersText)) {
+          return {
+            fileName: extractedName || headerName,
+            csvBuffer: Buffer.from(payload),
+          };
+        }
       }
+      pos = nextBoundary;
     }
 
     throw Object.assign(new Error('No CSV file part found'), { status: 400 });
@@ -584,13 +671,18 @@ class DashboardServer {
 
         const savedAs = this.screener.dataSource.saveUploadedBhavdata(fileName, csvBuffer);
         const streakDays = Number(url.searchParams.get('streakDays') || 3);
-        const data = await this.screener.ensureLoaded(true, streakDays);
+        const data = this.screener.loadFromUploadedCsv(savedAs, text, streakDays);
 
         DashboardServer.sendJson(res, 200, {
           uploaded: true,
           savedAs,
-          source: data.source,
+          fileName: savedAs,
+          source: savedAs,
+          streakDays: data.streakDays,
           universeTotal: data.universeTotal,
+          filteredTotal: data.stocks.length,
+          returned: data.stocks.length,
+          stocks: data.stocks,
         });
       } catch (err) {
         DashboardServer.sendJson(res, err.status || 400, { error: err.message });
@@ -605,11 +697,16 @@ class DashboardServer {
       }
       try {
         const streakDays = Number(url.searchParams.get('streakDays') || 3);
+        this.screener.dataSource.activeUploadName = null;
+        this.screener.cache = null;
+        this.screener.diskStore.clearSlice();
         const data = await this.screener.ensureLoaded(true, streakDays);
         DashboardServer.sendJson(res, 200, {
           refreshed: true,
+          fileName: data.fileName ?? data.source,
           source: data.source,
           universeTotal: data.universeTotal,
+          stocksCount: data.stocks.length,
         });
       } catch (err) {
         DashboardServer.sendJson(res, err.status || 500, { error: err.message || 'Refresh failed' });
@@ -669,6 +766,11 @@ class DashboardServer {
   th{position:sticky;top:0;background:#0f172a}
   tr.above-sma{background:rgba(22,163,74,.18);border-left:3px solid #22c55e}
   tr.above-deliv-qty{box-shadow:inset 0 -2px 0 #38bdf8}
+  #status{margin-left:8px;color:#93c5fd;font-size:0.95rem}
+  .meta-table{width:auto;margin-top:10px;margin-bottom:6px;background:#0f172a;border:1px solid #334155}
+  .meta-table th,.meta-table td{padding:6px 12px;border-bottom:none;border-right:1px solid #334155;font-size:0.9rem}
+  .meta-table th{position:static;color:#94a3b8;font-weight:600}
+  .meta-table td:last-child,.meta-table th:last-child{border-right:none}
 </style>
 </head><body>
   <nav>
@@ -709,11 +811,20 @@ class DashboardServer {
     </select>
     <input id="adminToken" type="password" placeholder="Admin token (optional)" style="width:170px" />
     <input id="csvFile" type="file" accept=".csv,text/csv" />
-    <button id="uploadCsv" type="button">Upload CSV</button>
     <button id="refresh" type="button">Reload CSV</button>
     <button id="clear" type="button">Reset</button>
+    <span id="status"></span>
   </div>
-  <p id="meta">Loading...</p>
+  <table class="meta-table" aria-label="Metadata">
+    <thead><tr><th>File</th><th>Source</th><th>Streak</th><th>Showing</th><th>Universe</th></tr></thead>
+    <tbody><tr>
+      <td id="metaFile">Loading...</td>
+      <td id="metaSource">-</td>
+      <td id="metaStreak">-</td>
+      <td id="metaShowing">-</td>
+      <td id="metaUniverse">-</td>
+    </tr></tbody>
+  </table>
   <table>
     <thead><tr><th>#</th><th>Symbol</th><th>Close</th><th>Prev Close</th><th>Traded Qty</th><th>Delivery %</th><th>SMA 20d %</th><th>Deliv Qty</th><th>Deliv SMA 20d</th><th>Streak</th><th>OI 3d Up</th></tr></thead>
     <tbody id="rows"></tbody>
@@ -745,20 +856,13 @@ class DashboardServer {
       });
     }
 
-    async function load() {
-      const qs = buildParams();
-      $('rawJson').href = '/api/stocks?' + qs.toString();
-      const res = await fetch('/api/stocks?' + qs.toString());
-      const data = await res.json();
-      if (!res.ok) {
-        $('meta').textContent = 'Error: ' + (data.error || res.status);
-        return;
-      }
-      $('meta').textContent =
-        'Source: ' + (data.source || 'none') +
-        ' | N=' + data.streakDays + 'd' +
-        ' | Showing ' + data.returned + ' of ' + data.filteredTotal +
-        ' (Universe: ' + data.universeTotal + ')';
+    function renderTable(data) {
+      $('metaFile').textContent = data.fileName || data.source || 'none';
+      $('metaSource').textContent = data.source || 'none';
+      $('metaStreak').textContent = data.streakDays + 'd';
+      $('metaShowing').textContent = data.returned + ' of ' + data.filteredTotal;
+      $('metaUniverse').textContent = String(data.universeTotal);
+
       $('rows').innerHTML = (data.stocks || []).map((s, i) => {
         const rowCls = [
           s.aboveSma20 ? 'above-sma' : '',
@@ -777,35 +881,59 @@ class DashboardServer {
       }).join('');
     }
 
-    controls.forEach((id) => $(id).addEventListener('input', load));
-    controls.forEach((id) => $(id).addEventListener('change', load));
-    $('uploadCsv').addEventListener('click', async () => {
-      const file = $('csvFile').files?.[0];
+    async function load() {
+      const qs = buildParams();
+      qs.set('_t', String(Date.now()));
+      $('rawJson').href = '/api/stocks?' + buildParams().toString();
+      const res = await fetch('/api/stocks?' + qs.toString(), { cache: 'no-store' });
+      const data = await res.json();
+      if (!res.ok) {
+        $('metaFile').textContent = 'Error: ' + (data.error || res.status);
+        return;
+      }
+      renderTable(data);
+    }
+
+    async function uploadAndRender(file) {
       if (!file) return;
+      $('status').textContent = 'Parsing ' + file.name + '...';
       const form = new FormData();
       form.append('file', file, file.name);
       const res = await fetch('/api/upload-csv?streakDays=' + encodeURIComponent($('streakDays').value || '3'), {
         method: 'POST',
         headers: authHeaders(),
         body: form,
+        cache: 'no-store',
       });
       const out = await res.json();
       if (!res.ok) {
-        $('meta').textContent = 'Upload failed: ' + (out.error || res.status);
+        $('status').textContent = 'Upload failed: ' + (out.error || res.status);
         return;
       }
-      await load();
+      $('status').textContent = 'Rendered ' + out.fileName + ' (' + out.returned + ' rows)';
+      renderTable(out);
+      $('csvFile').value = '';
+    }
+
+    controls.forEach((id) => $(id).addEventListener('input', load));
+    controls.forEach((id) => $(id).addEventListener('change', load));
+    $('csvFile').addEventListener('change', async () => {
+      const file = $('csvFile').files?.[0];
+      if (file) await uploadAndRender(file);
     });
     $('refresh').addEventListener('click', async () => {
+      $('status').textContent = 'Reloading...';
       const res = await fetch('/api/refresh?streakDays=' + encodeURIComponent($('streakDays').value || '3'), {
         method: 'POST',
         headers: authHeaders(),
+        cache: 'no-store',
       });
       const out = await res.json();
       if (!res.ok) {
-        $('meta').textContent = 'Refresh failed: ' + (out.error || res.status);
+        $('status').textContent = 'Refresh failed: ' + (out.error || res.status);
         return;
       }
+      $('status').textContent = 'Reloaded (' + out.stocksCount + ' rows)';
       await load();
     });
     $('clear').addEventListener('click', () => {
@@ -819,6 +947,7 @@ class DashboardServer {
       $('sort').value = 'deliveryPct';
       $('order').value = 'desc';
       $('limit').value = '${defaultLimit}';
+      $('status').textContent = '';
       load();
     });
     load();
